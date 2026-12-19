@@ -896,22 +896,53 @@ def case_get_or_create(cases, number, name, nature):
 
 
 def new_record(case, rtype):
+    """Records.New връща номер. Стойността остава само ако се вземе Records.Get(номер)."""
     recs = case.Records
+    before = 0
     try:
-        return recs.Create(rtype)
+        before = int(recs.Count)
     except Exception:
-        return recs.New(rtype)
+        before = 0
+    try:
+        token = recs.New(rtype)
+    except Exception:
+        token = recs.Create(rtype)
+    if isinstance(token, int):
+        return recs.Get(token)
+    try:
+        after = int(recs.Count)
+    except Exception:
+        after = before
+    if after > before:
+        return recs.Get(after)
+    if hasattr(token, "SetValue"):
+        return token
+    return recs.Get(int(token))
+
+
+def set_uniform_values(rec, px, py, pz):
+    # API на Robot е в N и m, независимо от показаните kN.
+    sx, sy, sz = float(px) * 1000.0, float(py) * 1000.0, float(pz) * 1000.0
+    setv(rec, ("I_URV_PX",), sx)
+    setv(rec, ("I_URV_PY",), sy)
+    setv(rec, ("I_URV_PZ",), sz)
+    for idx, val in ((0, sx), (1, sy), (2, sz)):
+        try:
+            rec.SetValue(idx, val)
+        except Exception:
+            pass
+    return sx, sy, sz
 
 
 def add_uniform(case, obj_ids, px=0.0, py=0.0, pz=0.0):
     if not obj_ids:
+        print("    няма обекти за този запис")
         return
     rec = new_record(case, C.I_LRT_UNIFORM)
+    sx, sy, sz = set_uniform_values(rec, px, py, pz)
     rec.Objects.FromText(" ".join(str(int(i)) for i in obj_ids))
-    setv(rec, ("I_URV_PX",), float(px))
-    setv(rec, ("I_URV_PY",), float(py))
-    setv(rec, ("I_URV_PZ",), float(pz))
-    print("    %d обекта  PX %+.3f  PY %+.3f  PZ %+.3f" % (len(obj_ids), px, py, pz))
+    set_uniform_values(rec, px, py, pz)
+    print("    %d обекта   PX %+.3f  PY %+.3f  PZ %+.3f kN/m2" % (len(obj_ids), px, py, pz))
 
 
 def add_self_weight(case):
@@ -921,9 +952,12 @@ def add_self_weight(case):
     setv(rec, ("I_DRV_X", "I_DRV_ZX"), 0.0)
     setv(rec, ("I_DRV_Y", "I_DRV_ZY"), 0.0)
     if not setv(rec, ("I_DRV_Z", "I_DRV_ZZ"), -1.0):
-        print("  не успях да задам посока −Z на собственото тегло")
-    else:
-        print("    собствено тегло, коефициент Z = -1")
+        try:
+            rec.SetValue(2, -1.0)
+        except Exception:
+            print("  не успях да задам посока −Z на собственото тегло")
+            return
+    print("    собствено тегло, коефициент Z = -1")
 
 
 def add_combination(cases, item):
@@ -1052,6 +1086,16 @@ def define_loads(structure, data):
         except Exception as exc:
             print("  комбинация %s не стана: %s" % (item.get("n"), exc))
     print("Комбинации: %d (от номер 101)." % n_ok)
+    for number in (1, 2, 3, 4, 5, 6):
+        try:
+            count = int(cases.Get(number).Records.Count)
+        except Exception as exc:
+            print("  случай %d: не се чете (%s)" % (number, exc))
+            continue
+        print("  случай %d: %d записа със стойност" % (number, count))
+        if count < 1:
+            print("  ВНИМАНИЕ: случай %d е празен." % number)
+    print("Стойностите в API са в N/m2. В таблицата на Robot, при единици kN, снегот трябва да се вижда около 1 kN/m2, не 0 и не 1000.")
     print("cpi не е включено. Покривният cpe е една средна стойност, не зони F-J.")
 
 
@@ -1152,8 +1196,12 @@ def main():
             except Exception:
                 pass
             print("Обшивки: %d / %d" % (len(made), len(DATA["claddings"])))
-            if len(made) != len(DATA["claddings"]):
-                print("Част от товарите ще липсват, защото обшивките не са създадени.")
+            if not made:
+                print("Няма обшивка. Повърхностният товар няма върху какво да стъпи.")
+            try:
+                robot.Project.ViewMngr.Refresh()
+            except Exception:
+                pass
             define_loads(structure, DATA)
 
         try:

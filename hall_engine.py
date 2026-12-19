@@ -633,7 +633,7 @@ from win32com.client import constants as C
 
 DATA = json.loads(r"""__DATA__""")
 
-DBS = ["EUROPEAN", "EURO", "EU", "ARCELOR", "DIN"]
+DBS = ["EURO", "Euro", "EUROPEAN", "ARCELOR", "DIN", "OST"]
 MATERIALS = {
     "S 235": ["S 235", "S235", "STEEL S235", "Steel S235"],
     "S 275": ["S 275", "S275", "STEEL S275", "Steel S275"],
@@ -702,51 +702,116 @@ def set_material(data, grade):
     return None
 
 
+def prop_value(data, const_names):
+    for cname in const_names:
+        if not hasattr(C, cname):
+            continue
+        try:
+            return float(data.GetValue(getattr(C, cname)))
+        except Exception:
+            continue
+    return None
+
+
+def section_real(data):
+    """Празен етикет в Robot е с Iy=1, Iz=1, Ix=1e-5. Истинско HEA/IPE е много по-голямо."""
+    iy = prop_value(data, ("I_BSDV_IY",))
+    iz = prop_value(data, ("I_BSDV_IZ",))
+    ix = prop_value(data, ("I_BSDV_IX",))
+    ax = prop_value(data, ("I_BSDV_AX",))
+    if iy is None and iz is None and ax is None:
+        return None
+    if iy is not None and iz is not None and abs(iy - 1.0) < 1e-3 and abs(iz - 1.0) < 1e-3:
+        return False
+    if ix is not None and 0.0 <= ix <= 1.0e-4 and iy is not None and abs(iy - 1.0) < 1e-3:
+        return False
+    if ax is not None and ax <= 0.0:
+        return False
+    if (iy is not None and iy <= 0.0) or (iz is not None and iz <= 0.0):
+        return False
+    return True
+
+
+def try_load(data, guess, db):
+    errors = []
+
+    def one(caller, title):
+        try:
+            result = caller()
+        except Exception as exc:
+            errors.append("%s: %s" % (title, exc))
+            return False
+        if result is False or result == 0:
+            errors.append("%s отказа" % title)
+            return False
+        if section_real(data) is False:
+            errors.append("%s върна празна геометрия (Iy=1, Iz=1)" % title)
+            return False
+        return True
+
+    if one(lambda: data.LoadFromDBase2(guess, db), "LoadFromDBase2"):
+        return True, ""
+    if one(lambda: data.LoadFromDBase(guess), "LoadFromDBase"):
+        return True, ""
+    return False, "; ".join(errors) or "няма данни"
+
+
+def label_name_for(guess):
+    # Името на етикета НЕ бива да съвпада с името в каталога.
+    # Иначе LoadFromDBase зарежда току-що създадения празен етикет вместо HEA/IPE.
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in str(guess))
+    return "HALL_" + cleaned
+
+
+def drop_section(labels, name):
+    try:
+        labels.Delete(C.I_LT_BAR_SECTION, name)
+    except Exception:
+        pass
+
+
 def ensure_section(project, structure, name, material):
     labels = structure.Labels
     last_error = "няма опит"
     for guess in variants(name):
-        lab = None
-        loaded = False
-        used_db = ""
+        drop_section(labels, guess)
         for db in DBS:
             try:
                 project.Preferences.SetCurrentDatabase(C.I_DT_SECTIONS, db)
             except Exception:
                 pass
-            if lab is None:
-                try:
-                    lab = labels.Create(C.I_LT_BAR_SECTION, guess)
-                except Exception as exc:
-                    last_error = str(exc)
-                    break
-            data = lab.Data
+            label_name = label_name_for(guess)
+            drop_section(labels, label_name)
             try:
-                data.LoadFromDBase2(guess, db)
-                loaded = True
-                used_db = db
-                break
+                lab = labels.Create(C.I_LT_BAR_SECTION, label_name)
             except Exception as exc:
                 last_error = str(exc)
-                try:
-                    data.LoadFromDBase(guess)
-                    loaded = True
-                    used_db = db
-                    break
-                except Exception as exc2:
-                    last_error = str(exc2)
-        if not loaded:
-            if lab is not None:
-                try:
-                    labels.Delete(C.I_LT_BAR_SECTION, guess)
-                except Exception:
-                    pass
-            continue
-        set_material(lab.Data, material)
-        if store_label(labels, lab, guess):
-            print("  сечение %s = %s (%s)" % (name, guess, used_db))
-            return guess
+                continue
+            ok, err = try_load(lab.Data, guess, db)
+            if not ok:
+                last_error = err
+                drop_section(labels, label_name)
+                continue
+            set_material(lab.Data, material)
+            if section_real(lab.Data) is False:
+                ok, err = try_load(lab.Data, guess, db)
+                if not ok:
+                    last_error = err or "задаването на материал занули сечението"
+                    drop_section(labels, label_name)
+                    continue
+            if not store_label(labels, lab, label_name):
+                drop_section(labels, label_name)
+                continue
+            if section_real(lab.Data) is False:
+                last_error = "след запис геометрията е празна"
+                drop_section(labels, label_name)
+                continue
+            iy = prop_value(lab.Data, ("I_BSDV_IY",))
+            ax = prop_value(lab.Data, ("I_BSDV_AX",))
+            print("  сечение %s <- %s / %s   A=%s  Iy=%s" % (name, guess, db, ax, iy))
+            return label_name
     print("  НЕ Е НАМЕРЕНО сечение '%s' (%s)" % (name, last_error))
+    print("  Прътът остава без сечение. Празен етикет не се записва.")
     return None
 
 
@@ -1101,10 +1166,10 @@ def main():
         print("Възли %d, пръти %d" % (len(DATA["nodes"]), len(DATA["bars"])))
         if failed:
             print("Без сечение останаха пръти: %s" % failed)
-            print("Вземи точното име от Section Database и го сложи в генератора.")
-            print("Z профил често го няма в EUROPEAN.")
+            print("Празен етикет не е записан. Ако името го няма в EURO, вземи го от Section Database.")
+            print("Z профил често го няма там. Докато го няма, тези пръти нямат Iy и не се проверяват.")
         else:
-            print("Всички сечения са присвоени.")
+            print("Всички сечения са заредени от каталога (не празен етикет с Iy=1).")
         if not DATA.get("with_loads"):
             print("Товари няма — това е скриптът само за геометрия.")
         pause("Enter за край...")
